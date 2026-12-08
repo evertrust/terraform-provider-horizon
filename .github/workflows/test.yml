@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   license:
-    runs-on: runs-on=${{ github.run_id }}/runner=evertrust
+    runs-on: ubuntu-latest
     steps:
       - name: Configure Runs-On
         uses: runs-on/action@v2
@@ -33,7 +33,7 @@ jobs:
         run: mise run license:check
 
   test:
-    runs-on: runs-on=${{ github.run_id }}/runner=evertrust
+    runs-on: ubuntu-latest
 
     strategy:
       fail-fast: false
@@ -49,8 +49,6 @@ jobs:
           mongo-version: 8.0.4
 
     steps:
-      - name: Configure Runs-On
-        uses: runs-on/action@v2
       - name: Fetch secrets via Vault
         uses: hashicorp/vault-action@v3
         with:
