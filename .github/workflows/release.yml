@@ -10,7 +10,16 @@ permissions:
   id-token: write
 
 jobs:
+  # Gate: the same build in snapshot mode must hold no trustcore token and no unused trustcore
+  # package before anything is published.
+  check-artifacts:
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/check-artifacts.yml
+
   goreleaser:
+    needs: check-artifacts
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -19,11 +28,21 @@ jobs:
       - name: Unshallow
         run: git fetch --prune --unshallow
 
+      # Read access to the private trustcore module. Keep it before any step that runs go.
+      - name: Authenticate the private Go modules
+        uses: ./.github/actions/private-go-modules
+        with:
+          vault-addr: ${{ vars.VAULT_ADDR }}
+          vault-auth-method: ${{ vars.VAULT_AUTH_METHOD }}
+          vault-auth-path: ${{ vars.VAULT_AUTH_PATH }}
+
+      # No cache: the Go module and build caches hold the whole trustcore module, and the caches
+      # of this public repository can be read from outside.
       - name: Set up Go
         uses: actions/setup-go@v3
         with:
           go-version-file: "go.mod"
-          cache: true
+          cache: false
 
       - name: Fetch secrets via Vault
         uses: hashicorp/vault-action@v2
