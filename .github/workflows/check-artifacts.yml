@@ -1,0 +1,52 @@
+name: check-artifacts
+
+# Builds the release with GoReleaser in snapshot mode, then checks dist/ before anything is
+# published: the trustcore token is in no file, the archives hold only the binary and the legal
+# files, and each binary links only the trustcore packages the provider imports. Called by test.yml
+# on pull requests; release.yml runs the same check on the dist/ it publishes.
+#
+# dist/ stays on this runner: no upload-artifact and no cache, since this repository is public.
+
+on:
+  workflow_call:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # id-token: Vault login for the TrustCore GitHub App credentials.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # Read access to the private trustcore module. Keep it before any step that runs go.
+      - name: Authenticate the private Go modules
+        id: private-go-modules
+        uses: ./.github/actions/private-go-modules
+        with:
+          vault-addr: ${{ vars.VAULT_ADDR }}
+          vault-auth-method: ${{ vars.VAULT_AUTH_METHOD }}
+          vault-auth-path: ${{ vars.VAULT_AUTH_PATH }}
+
+      # No cache: the Go module and build caches hold the whole trustcore module.
+      - name: Set up Go
+        uses: actions/setup-go@v3
+        with:
+          go-version-file: "go.mod"
+          cache: false
+
+      # Same GoReleaser version and config as release.yml; snapshot mode publishes nothing.
+      - name: Build the release with GoReleaser
+        uses: goreleaser/goreleaser-action@v4
+        with:
+          version: "~> v1"
+          args: release --snapshot --clean --skip=sign
+
+      - name: Check the release output
+        env:
+          TRUSTCORE_READ_TOKEN: ${{ steps.private-go-modules.outputs.token }}
+        run: .github/scripts/check-release-artifacts.sh dist .

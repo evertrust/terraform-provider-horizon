@@ -10,6 +10,8 @@ permissions:
   id-token: write
 
 jobs:
+  # GoReleaser builds and signs without publishing, check-release-artifacts.sh checks that very
+  # dist/, and only then are its files uploaded: what is published is what was checked.
   goreleaser:
     runs-on: ubuntu-latest
     steps:
@@ -19,11 +21,22 @@ jobs:
       - name: Unshallow
         run: git fetch --prune --unshallow
 
+      # Read access to the private trustcore module. Keep it before any step that runs go.
+      - name: Authenticate the private Go modules
+        id: private-go-modules
+        uses: ./.github/actions/private-go-modules
+        with:
+          vault-addr: ${{ vars.VAULT_ADDR }}
+          vault-auth-method: ${{ vars.VAULT_AUTH_METHOD }}
+          vault-auth-path: ${{ vars.VAULT_AUTH_PATH }}
+
+      # No cache: the Go module and build caches hold the whole trustcore module, and the caches
+      # of this public repository can be read from outside.
       - name: Set up Go
         uses: actions/setup-go@v3
         with:
           go-version-file: "go.mod"
-          cache: true
+          cache: false
 
       - name: Fetch secrets via Vault
         uses: hashicorp/vault-action@v2
@@ -40,12 +53,42 @@ jobs:
         with:
           gpg_private_key: ${{ env.PGP_PRIVATE_KEY }}
 
-      - name: Run GoReleaser
+      # Build, archive, checksum and sign; --skip=publish uploads nothing.
+      - name: Build the release with GoReleaser
         uses: goreleaser/goreleaser-action@v4
         with:
           version: "~> v1"
-          args: release --rm-dist
+          args: release --clean --skip=publish
         env:
           GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
-          # GitHub sets this automatically
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # GoReleaser uploads the manifest from the repository root under this name (release.extra_files
+      # in .goreleaser.yml); copy it into dist/ so that it is checked and uploaded with the rest.
+      - name: Add the registry manifest to the release output
+        run: |
+          name=$(jq -r '.project_name + "_" + .version' dist/metadata.json)
+          cp terraform-registry-manifest.json "dist/${name}_manifest.json"
+
+      - name: Check the release output
+        env:
+          TRUSTCORE_READ_TOKEN: ${{ steps.private-go-modules.outputs.token }}
+        run: .github/scripts/check-release-artifacts.sh dist .
+
+      # The files GoReleaser would have uploaded: archives, checksums, their signature, manifest.
+      - name: Publish the checked release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag=$(jq -r .tag dist/metadata.json)
+          name=$(jq -r '.project_name + "_" + .version' dist/metadata.json)
+          shopt -s nullglob
+          archives=(dist/*.zip)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::error::No archive in dist/"
+            exit 1
+          fi
+          gh release create "$tag" --verify-tag --title "$tag" --notes "" \
+            "${archives[@]}" \
+            "dist/${name}_SHA256SUMS" \
+            "dist/${name}_SHA256SUMS.sig" \
+            "dist/${name}_manifest.json"
