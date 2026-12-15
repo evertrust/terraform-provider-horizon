@@ -546,7 +546,7 @@ func (r *CertificateResource) Read(ctx context.Context, req resource.ReadRequest
 	tflog.Debug(ctx, fmt.Sprintf("Successfully got certificate %s", data.Id.ValueString()))
 
 	cert := certResp.GetCertificate()
-	fillResourceFromCertificate(&data, toCertificate(&cert))
+	fillResourceFromCertificate(&data, &cert)
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -628,7 +628,7 @@ func (r *CertificateResource) Update(ctx context.Context, req resource.UpdateReq
 			return
 		}
 		normalized := certResp.GetCertificate()
-		fillResourceFromCertificate(&data, toCertificate(&normalized))
+		fillResourceFromCertificate(&data, &normalized)
 		certID = data.Id.ValueString()
 
 		if renewed.Pkcs12.IsSet() && renewed.Pkcs12.Get() != nil && !data.Pkcs12WriteOnly.ValueBool() {
@@ -885,44 +885,6 @@ func isInRenewalWindow(notAfter types.Int64, renewBeforeDays types.Int64, now ti
 	}
 	renewalDate := time.UnixMilli(notAfter.ValueInt64()).AddDate(0, 0, -int(renewBeforeDays.ValueInt64()))
 	return now.After(renewalDate)
-}
-
-func toCertificate(r *models.CertificateResponse) *models.Certificate {
-	return &models.Certificate{
-		Id:                    r.Id,
-		Certificate:           r.Certificate,
-		ContactEmail:          r.ContactEmail,
-		CrlSynchronized:       r.CrlSynchronized,
-		DiscoveredTrusted:     r.DiscoveredTrusted,
-		DiscoveryData:         r.DiscoveryData,
-		DiscoveryInfo:         r.DiscoveryInfo,
-		Dn:                    r.Dn,
-		Escrowed:              r.Escrowed,
-		Extensions:            r.Extensions,
-		Grades:                r.Grades,
-		HolderId:              r.HolderId,
-		Issuer:                r.Issuer,
-		KeyType:               r.KeyType,
-		Labels:                r.Labels,
-		Metadata:              r.Metadata,
-		Module:                r.Module,
-		NotAfter:              r.NotAfter,
-		NotBefore:             r.NotBefore,
-		Owner:                 r.Owner,
-		Profile:               r.Profile,
-		PublicKeyThumbprint:   r.PublicKeyThumbprint,
-		RevocationDate:        r.RevocationDate,
-		RevocationReason:      r.RevocationReason,
-		Revoked:               r.Revoked,
-		SelfSigned:            r.SelfSigned,
-		Serial:                r.Serial,
-		SigningAlgorithm:      r.SigningAlgorithm,
-		SubjectAlternateNames: r.SubjectAlternateNames,
-		Team:                  r.Team,
-		ThirdPartyData:        r.ThirdPartyData,
-		Thumbprint:            r.Thumbprint,
-		TriggerResults:        r.TriggerResults,
-	}
 }
 
 // validateWriteOnlyFlags rejects unknown values for the write-only flags.
