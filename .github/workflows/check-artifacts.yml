@@ -3,7 +3,7 @@ name: check-artifacts
 # Builds the release with GoReleaser in snapshot mode, then checks dist/ before anything is
 # published: the trustcore token is in no file, the archives hold only the binary and the legal
 # files, and each binary links only the trustcore packages the provider imports. Called by test.yml
-# and, as a gate, by release.yml.
+# on pull requests; release.yml runs the same check on the dist/ it publishes.
 #
 # dist/ stays on this runner: no upload-artifact and no cache, since this repository is public.
 
