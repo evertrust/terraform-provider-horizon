@@ -100,6 +100,7 @@ func secret(v string) models.SecretString {
 func certificateWithID(id string) models.Certificate {
 	c := models.NewCertificateWithDefaults()
 	c.SetId(id)
+	c.SetCertificate("PEM")
 	return *c
 }
 
@@ -133,6 +134,12 @@ func enrollGet(id, certID, pkcs12, password string, status models.RequestStatus)
 	}
 	resp := models.WebRAEnrollRequestOnGetResponseAsRequestGet200Response(r)
 	return &resp
+}
+
+func enrollGetWithoutHolder(id, pkcs12, password string) *models.RequestGet200Response {
+	resp := enrollGet(id, "", pkcs12, password, models.REQUESTSTATUS_COMPLETED)
+	resp.WebRAEnrollRequestOnGetResponse.HolderId = nil
+	return resp
 }
 
 func recoverGet(id, certID, pkcs12, password string, status models.RequestStatus) *models.RequestGet200Response {
@@ -176,6 +183,7 @@ func renewGet(id, certID, pkcs12, password string, status models.RequestStatus) 
 func recoverSubmit(id, certID, pkcs12, password string, status models.RequestStatus) *models.RequestSubmit201Response {
 	r := models.NewWebRARecoverRequestOnSubmitResponseWithDefaults()
 	r.Id = id
+	r.Module = models.MODULE_WEBRA
 	r.Workflow = workflowRecover
 	r.Status = status
 	r.HolderId = testHolderID
@@ -260,6 +268,30 @@ func TestResolvePkcs12(t *testing.T) {
 			wantCertID:    testCertID,
 			wantPkcs12:    testPkcs12,
 			wantPassword:  testPassword,
+		},
+		{
+			name: "enroll: request without certificate or holder uses the ones of the lookup",
+			rc: &fakeRequestClient{
+				searchResults: searchMap(searchResultsWith("e1", testCertID, workflowEnroll), emptySearchResults()),
+				getResponses: map[string]*models.RequestGet200Response{
+					"e1": enrollGetWithoutHolder("e1", testPkcs12, testPassword),
+				},
+			},
+			wantSource:    sourceEnrollRequest,
+			wantRequestID: "e1",
+			wantCertID:    testCertID,
+			wantHolderID:  testHolderID,
+		},
+		{
+			name: "enroll: request that cannot hold a pkcs12 falls through to create",
+			rc: &fakeRequestClient{
+				searchResults: searchMap(searchResultsWith("e1", testCertID, workflowEnroll), emptySearchResults()),
+				getResponses: map[string]*models.RequestGet200Response{
+					"e1": {EstEnrollRequestOnGetResponse: models.NewEstEnrollRequestOnGetResponseWithDefaults()},
+				},
+				submitResp: recoverSubmit("rn", testCertID, testPkcs12, testPassword, models.REQUESTSTATUS_COMPLETED),
+			},
+			wantSource: sourceCreatedRecoveryRequest,
 		},
 		{
 			name: "enroll: missing pkcs12 falls through to create",
@@ -524,6 +556,42 @@ func TestResolvePkcs12(t *testing.T) {
 			},
 			wantErr: "did not return material",
 		},
+		{
+			name: "create: GET without material returns a diagnostic",
+			rc: &fakeRequestClient{
+				searchResults: searchMap(emptySearchResults(), emptySearchResults()),
+				submitResp:    recoverSubmit("rn", "", "", "", models.REQUESTSTATUS_COMPLETED),
+				getResponses: map[string]*models.RequestGet200Response{
+					"rn": recoverGet("rn", testCertID, "", "", models.REQUESTSTATUS_COMPLETED),
+				},
+			},
+			wantErr: "did not return material",
+		},
+		{
+			name: "create: empty GET response returns a diagnostic",
+			rc: &fakeRequestClient{
+				searchResults: searchMap(emptySearchResults(), emptySearchResults()),
+				submitResp:    recoverSubmit("rn", "", "", "", models.REQUESTSTATUS_COMPLETED),
+			},
+			wantErr: "Unexpected request type",
+		},
+		{
+			name: "create: nil submit response returns a diagnostic",
+			rc: &fakeRequestClient{
+				searchResults: searchMap(emptySearchResults(), emptySearchResults()),
+			},
+			wantErr: "Response is nil",
+		},
+		{
+			name: "create: submit response of another workflow returns a diagnostic",
+			rc: &fakeRequestClient{
+				searchResults: searchMap(emptySearchResults(), emptySearchResults()),
+				submitResp: &models.RequestSubmit201Response{
+					WebRARenewRequestOnSubmitResponse: models.NewWebRARenewRequestOnSubmitResponseWithDefaults(),
+				},
+			},
+			wantErr: "Unexpected request type",
+		},
 	}
 
 	for _, tt := range tests {
@@ -609,8 +677,8 @@ func TestResolvePkcs12(t *testing.T) {
 				t.Errorf("password = %q, want %q", material.Password, tt.wantPassword)
 			}
 			// A successful result must always carry usable material.
-			if !material.hasMaterial() {
-				t.Errorf("expected non-empty pkcs12 and password, got %+v", material)
+			if material.Pkcs12 == "" || material.Password == "" {
+				t.Error("expected non-empty pkcs12 and password")
 			}
 		})
 	}
