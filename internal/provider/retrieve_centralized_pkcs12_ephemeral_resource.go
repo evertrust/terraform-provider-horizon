@@ -13,6 +13,7 @@ import (
 	horizon "github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/horizon-go/v2/models"
 	"github.com/evertrust/trustcore/horizonpassword"
+	"github.com/evertrust/trustcore/horizonrequest"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral/schema"
@@ -63,10 +64,6 @@ type pkcs12Material struct {
 	Source          string
 	Pkcs12          string
 	Password        string
-}
-
-func (m pkcs12Material) hasMaterial() bool {
-	return m.Pkcs12 != "" && m.Password != ""
 }
 
 func (r *RetrieveCentralizedPkcs12EphemeralResource) Metadata(ctx context.Context, req ephemeral.MetadataRequest, resp *ephemeral.MetadataResponse) {
@@ -394,19 +391,18 @@ func tryExistingRequest(ctx context.Context, rc requestClient, certID, holderID,
 			continue
 		}
 
-		material, ok := materialFromGet(getResp)
-		if !ok || !material.hasMaterial() {
+		request, err := horizonrequest.FromGet(getResp)
+		if err != nil {
+			tflog.Debug(ctx, fmt.Sprintf("Skipping %s request %s; response was not usable", workflow, id), map[string]any{"error": err.Error()})
+			continue
+		}
+		p12, err := request.PKCS12()
+		if err != nil {
+			tflog.Debug(ctx, fmt.Sprintf("Skipping %s request %s; it has no usable PKCS#12", workflow, id), map[string]any{"error": err.Error()})
 			continue
 		}
 
-		material.Source = source
-		if material.CertificateID == "" {
-			material.CertificateID = certID
-		}
-		if material.HolderID == "" {
-			material.HolderID = holderID
-		}
-		return &material, true, nil
+		return newPkcs12Material(request, p12, source, certID, holderID), true, nil
 	}
 
 	return nil, false, nil
@@ -512,41 +508,34 @@ func createRecovery(ctx context.Context, rc requestClient, certID string, cert c
 		return nil, diags
 	}
 
-	submit := submitResp.WebRARecoverRequestOnSubmitResponse
-	if submit == nil {
+	submitted, err := horizonrequest.FromSubmit(submitResp)
+	if err == nil {
+		err = submitted.Expect(models.MODULE_WEBRA, models.WORKFLOW_RECOVER)
+	}
+	if err != nil {
 		diags.AddError(
 			"Unexpected request type",
-			fmt.Sprintf("Horizon returned an unexpected response type (%T) for the recovery request.", submitResp.GetActualInstance()),
+			"Horizon returned an unexpected response for the recovery request: "+err.Error(),
 		)
 		return nil, diags
 	}
 
-	material := materialFromRecoverSubmit(submit)
-	material.Source = sourceCreatedRecoveryRequest
-	if material.CertificateID == "" {
-		material.CertificateID = certID
-	}
-	if material.HolderID == "" {
-		material.HolderID = cert.HolderID
-	}
-	if material.Password == "" {
-		material.Password = password
+	// Horizon returns no password when the password mode of the profile is
+	// manual: the PKCS#12 then opens with the password sent.
+	if p12, err := submitted.PKCS12WithPassword(password); err == nil {
+		return newPkcs12Material(submitted, p12, sourceCreatedRecoveryRequest, certID, cert.HolderID), diags
 	}
 
-	if material.hasMaterial() {
-		return &material, diags
-	}
-
-	switch material.RequestStatus {
-	case string(models.REQUESTSTATUS_PENDING), string(models.REQUESTSTATUS_DENIED), string(models.REQUESTSTATUS_CANCELED):
+	switch submitted.Status {
+	case models.REQUESTSTATUS_PENDING, models.REQUESTSTATUS_DENIED, models.REQUESTSTATUS_CANCELED:
 		diags.AddError(
 			"Recovery request did not complete",
-			fmt.Sprintf("Recovery request %s is in status %q and did not return PKCS#12 material. Approval may be required before the material is available.", material.RequestID, material.RequestStatus),
+			fmt.Sprintf("Recovery request %s is in status %q and did not return PKCS#12 material. Approval may be required before the material is available.", submitted.ID, submitted.Status),
 		)
 		return nil, diags
 	}
 
-	if material.RequestID == "" {
+	if submitted.ID == "" {
 		diags.AddError(
 			"Recovery request did not return material",
 			"The recovery request completed without a request ID or PKCS#12 material.",
@@ -554,41 +543,55 @@ func createRecovery(ctx context.Context, rc requestClient, certID string, cert c
 		return nil, diags
 	}
 
-	getResp, err := rc.get(ctx, material.RequestID)
+	getResp, err := rc.get(ctx, submitted.ID)
 	if err != nil {
 		diags.AddError("Failed to retrieve recovery request", err.Error())
 		return nil, diags
 	}
 
-	getMaterial, ok := materialFromGet(getResp)
-	if !ok {
-		diags.AddError(
-			"Unexpected request type",
-			fmt.Sprintf("Horizon returned an unexpected response type for recovery request %s.", material.RequestID),
-		)
-		return nil, diags
+	var p12 horizonrequest.PKCS12
+	fetched, err := horizonrequest.FromGet(getResp)
+	if err == nil {
+		p12, err = fetched.PKCS12WithPassword(password)
 	}
-
-	getMaterial.Source = sourceCreatedRecoveryRequest
-	if getMaterial.CertificateID == "" {
-		getMaterial.CertificateID = certID
-	}
-	if getMaterial.HolderID == "" {
-		getMaterial.HolderID = cert.HolderID
-	}
-	if getMaterial.Password == "" {
-		getMaterial.Password = password
-	}
-
-	if !getMaterial.hasMaterial() {
+	if errors.Is(err, horizonrequest.ErrMissingPKCS12) {
 		diags.AddError(
 			"Recovery request did not return material",
-			fmt.Sprintf("Recovery request %s completed without PKCS#12 material.", getMaterial.RequestID),
+			fmt.Sprintf("Recovery request %s completed without PKCS#12 material.", submitted.ID),
+		)
+		return nil, diags
+	}
+	if err != nil {
+		diags.AddError(
+			"Unexpected request type",
+			fmt.Sprintf("Horizon returned an unexpected response for recovery request %s: %s", submitted.ID, err),
 		)
 		return nil, diags
 	}
 
-	return &getMaterial, diags
+	return newPkcs12Material(fetched, p12, sourceCreatedRecoveryRequest, certID, cert.HolderID), diags
+}
+
+// newPkcs12Material maps a request and its PKCS#12 to the material of the
+// resource. certID and holderID are used when the request has no certificate or
+// no holder.
+func newPkcs12Material(request horizonrequest.Request, p12 horizonrequest.PKCS12, source, certID, holderID string) *pkcs12Material {
+	if cert, err := request.Certificate(); err == nil && cert.Id != "" {
+		certID = cert.Id
+	}
+	if request.HolderID != "" {
+		holderID = request.HolderID
+	}
+	return &pkcs12Material{
+		CertificateID:   certID,
+		HolderID:        holderID,
+		RequestID:       request.ID,
+		RequestWorkflow: string(request.Workflow),
+		RequestStatus:   string(request.Status),
+		Source:          source,
+		Pkcs12:          p12.Value,
+		Password:        p12.Password,
+	}
 }
 
 // usableRequestIDs returns the IDs of search results matching the requested
@@ -612,108 +615,4 @@ func usableRequestIDs(resp *models.RequestSearchResultsResponse, certID, workflo
 		}
 	}
 	return ids
-}
-
-func materialFromGet(resp *models.RequestGet200Response) (pkcs12Material, bool) {
-	if resp == nil {
-		return pkcs12Material{}, false
-	}
-	if r := resp.WebRARecoverRequestOnApproveResponse; r != nil {
-		return materialFromRecoverApprove(r), true
-	}
-	if r := resp.WebRAEnrollRequestOnGetResponse; r != nil {
-		return materialFromEnrollGet(r), true
-	}
-	if r := resp.WebRARenewRequestOnApproveResponse; r != nil {
-		return materialFromRenewApprove(r), true
-	}
-	return pkcs12Material{}, false
-}
-
-func materialFromEnrollGet(r *models.WebRAEnrollRequestOnGetResponse) pkcs12Material {
-	m := pkcs12Material{
-		RequestID:       r.GetId(),
-		RequestWorkflow: r.Workflow,
-		RequestStatus:   string(r.GetStatus()),
-		HolderID:        r.GetHolderId(),
-	}
-	if r.HasCertificate() {
-		cert := r.GetCertificate()
-		m.CertificateID = cert.GetId()
-	}
-	if r.HasPkcs12() {
-		pkcs12 := r.GetPkcs12()
-		m.Pkcs12 = pkcs12.GetValue()
-	}
-	if r.HasPassword() {
-		password := r.GetPassword()
-		m.Password = password.GetValue()
-	}
-	return m
-}
-
-func materialFromRenewApprove(r *models.WebRARenewRequestOnApproveResponse) pkcs12Material {
-	m := pkcs12Material{
-		RequestID:       r.GetId(),
-		RequestWorkflow: r.Workflow,
-		RequestStatus:   string(r.GetStatus()),
-		HolderID:        r.HolderId,
-	}
-	if r.HasCertificate() {
-		cert := r.GetCertificate()
-		m.CertificateID = cert.GetId()
-	}
-	if r.HasPkcs12() {
-		pkcs12 := r.GetPkcs12()
-		m.Pkcs12 = pkcs12.GetValue()
-	}
-	if r.HasPassword() {
-		password := r.GetPassword()
-		m.Password = password.GetValue()
-	}
-	return m
-}
-
-func materialFromRecoverApprove(r *models.WebRARecoverRequestOnApproveResponse) pkcs12Material {
-	m := pkcs12Material{
-		RequestID:       r.GetId(),
-		RequestWorkflow: r.Workflow,
-		RequestStatus:   string(r.GetStatus()),
-		HolderID:        r.HolderId,
-	}
-	if r.HasCertificate() {
-		cert := r.GetCertificate()
-		m.CertificateID = cert.GetId()
-	}
-	if r.HasPkcs12() {
-		pkcs12 := r.GetPkcs12()
-		m.Pkcs12 = pkcs12.GetValue()
-	}
-	if r.HasPassword() {
-		password := r.GetPassword()
-		m.Password = password.GetValue()
-	}
-	return m
-}
-
-func materialFromRecoverSubmit(r *models.WebRARecoverRequestOnSubmitResponse) pkcs12Material {
-	m := pkcs12Material{
-		RequestID:       r.GetId(),
-		RequestWorkflow: r.Workflow,
-		RequestStatus:   string(r.GetStatus()),
-		HolderID:        r.HolderId,
-	}
-	if r.HasCertificate() {
-		cert := r.GetCertificate()
-		m.CertificateID = cert.GetId()
-	}
-	if r.HasPkcs12() {
-		pkcs12 := r.GetPkcs12()
-		m.Pkcs12 = pkcs12.GetValue()
-	}
-	if r.HasPassword() {
-		password := r.GetPassword()
-		m.Password = password.GetValue()
-	}
-	return m
 }

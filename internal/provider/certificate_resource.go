@@ -11,6 +11,7 @@ import (
 
 	horizon "github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/horizon-go/v2/models"
+	"github.com/evertrust/trustcore/horizonrequest"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -460,15 +461,9 @@ func (r *CertificateResource) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
-	enrollResp := submitResp.WebRAEnrollRequestOnSubmitResponse
-	if enrollResp == nil {
-		resp.Diagnostics.AddError("Unexpected response type", "Expected WebRAEnrollRequestOnSubmitResponse")
-		return
-	}
-
-	cert := enrollResp.Certificate.Get()
-	if cert == nil {
-		resp.Diagnostics.AddError("Missing certificate in enroll response", "The enroll response did not contain a certificate.")
+	cert, enrollDiags := submittedCertificate(submitResp, models.WORKFLOW_ENROLL)
+	resp.Diagnostics.Append(enrollDiags...)
+	if enrollDiags.HasError() {
 		return
 	}
 
@@ -505,14 +500,18 @@ func (r *CertificateResource) Create(ctx context.Context, req resource.CreateReq
 
 	fillResourceFromCertificate(&data, cert)
 
-	if enrollResp.Pkcs12.IsSet() && enrollResp.Pkcs12.Get() != nil && !data.Pkcs12WriteOnly.ValueBool() {
-		data.Pkcs12 = types.StringValue(enrollResp.Pkcs12.Get().GetValue())
+	// A profile can show the PKCS#12 without its password, or the password
+	// without the PKCS#12: read each one on its own. horizonrequest returns the
+	// PKCS#12 only with its password.
+	enrolled := submitResp.WebRAEnrollRequestOnSubmitResponse
+	if pkcs12, _ := enrolled.GetPkcs12Ok(); pkcs12 != nil && !data.Pkcs12WriteOnly.ValueBool() {
+		data.Pkcs12 = types.StringValue(pkcs12.GetValue())
 	} else if data.Pkcs12WriteOnly.ValueBool() {
 		data.Pkcs12 = types.StringNull()
 	}
 
-	if enrollResp.Password.IsSet() && enrollResp.Password.Get() != nil && !data.PasswordWriteOnly.ValueBool() {
-		data.Password = types.StringValue(enrollResp.Password.Get().GetValue())
+	if password, _ := enrolled.GetPasswordOk(); password != nil && !data.PasswordWriteOnly.ValueBool() {
+		data.Password = types.StringValue(password.GetValue())
 	} else if data.PasswordWriteOnly.ValueBool() {
 		data.Password = types.StringNull()
 	}
@@ -615,12 +614,11 @@ func (r *CertificateResource) Update(ctx context.Context, req resource.UpdateReq
 			return
 		}
 
-		renewed, renewDiags := extractRenewedCertificate(renewResp)
+		renewedCert, renewDiags := submittedCertificate(renewResp, models.WORKFLOW_RENEW)
 		resp.Diagnostics.Append(renewDiags...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		renewedCert := renewed.Certificate.Get()
 
 		certResp, _, err := r.client.CertificateAPI.CertificateGetId(ctx, renewedCert.Id).Execute()
 		if err != nil {
@@ -631,13 +629,15 @@ func (r *CertificateResource) Update(ctx context.Context, req resource.UpdateReq
 		fillResourceFromCertificate(&data, &normalized)
 		certID = data.Id.ValueString()
 
-		if renewed.Pkcs12.IsSet() && renewed.Pkcs12.Get() != nil && !data.Pkcs12WriteOnly.ValueBool() {
-			data.Pkcs12 = types.StringValue(renewed.Pkcs12.Get().GetValue())
+		// Read on their own for the same reason as in Create.
+		renewed := renewResp.WebRARenewRequestOnSubmitResponse
+		if pkcs12, _ := renewed.GetPkcs12Ok(); pkcs12 != nil && !data.Pkcs12WriteOnly.ValueBool() {
+			data.Pkcs12 = types.StringValue(pkcs12.GetValue())
 		} else if data.Pkcs12WriteOnly.ValueBool() {
 			data.Pkcs12 = types.StringNull()
 		}
-		if renewed.Password.IsSet() && renewed.Password.Get() != nil && !data.PasswordWriteOnly.ValueBool() {
-			data.Password = types.StringValue(renewed.Password.Get().GetValue())
+		if password, _ := renewed.GetPasswordOk(); password != nil && !data.PasswordWriteOnly.ValueBool() {
+			data.Password = types.StringValue(password.GetValue())
 		} else if data.PasswordWriteOnly.ValueBool() {
 			data.Password = types.StringNull()
 		}
@@ -689,7 +689,7 @@ func (r *CertificateResource) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 
-	cert, updateDiags := extractUpdatedCertificate(submitResp)
+	cert, updateDiags := submittedCertificate(submitResp, models.WORKFLOW_UPDATE)
 	resp.Diagnostics.Append(updateDiags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -832,38 +832,25 @@ func renewalTriggerFor(notAfter int64) string {
 	return fmt.Sprintf("renew-%d", notAfter)
 }
 
-func extractRenewedCertificate(resp *models.RequestSubmit201Response) (*models.WebRARenewRequestOnSubmitResponse, diag.Diagnostics) {
+// submittedCertificate returns the certificate of the response to a submitted
+// WebRA request of the given workflow.
+func submittedCertificate(resp *models.RequestSubmit201Response, workflow models.Workflow) (*models.Certificate, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if resp == nil {
-		diags.AddError("Empty renew response", "The WebRA renew request returned no response body.")
+		diags.AddError(fmt.Sprintf("Empty %s response", workflow), fmt.Sprintf("The WebRA %s request returned no response body.", workflow))
 		return nil, diags
 	}
-	renewed := resp.WebRARenewRequestOnSubmitResponse
-	if renewed == nil {
-		diags.AddError("Unexpected response type", "Expected WebRARenewRequestOnSubmitResponse")
+	request, err := horizonrequest.FromSubmit(resp)
+	if err == nil {
+		err = request.Expect(models.MODULE_WEBRA, workflow)
+	}
+	if err != nil {
+		diags.AddError("Unexpected response type", fmt.Sprintf("Expected a WebRA %s request: %s", workflow, err))
 		return nil, diags
 	}
-	if renewed.Certificate.Get() == nil {
-		diags.AddError("Missing certificate in renew response", "The renew response did not contain a certificate.")
-		return nil, diags
-	}
-	return renewed, diags
-}
-
-func extractUpdatedCertificate(resp *models.RequestSubmit201Response) (*models.Certificate, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	if resp == nil {
-		diags.AddError("Empty update response", "The WebRA update request returned no response body.")
-		return nil, diags
-	}
-	updated := resp.WebRAUpdateRequestOnSubmitResponse
-	if updated == nil {
-		diags.AddError("Unexpected response type", "Expected WebRAUpdateRequestOnSubmitResponse")
-		return nil, diags
-	}
-	cert := updated.Certificate.Get()
-	if cert == nil {
-		diags.AddError("Missing certificate in update response", "The update response did not contain a certificate.")
+	cert, err := request.Certificate()
+	if err != nil {
+		diags.AddError(fmt.Sprintf("Missing certificate in %s response", workflow), fmt.Sprintf("The %s response did not contain a certificate: %s", workflow, err))
 		return nil, diags
 	}
 	return cert, diags
