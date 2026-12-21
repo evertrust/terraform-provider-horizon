@@ -7,11 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 
 	horizon "github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/horizon-go/v2/models"
+	"github.com/evertrust/trustcore/horizonerror"
 	"github.com/evertrust/trustcore/horizonpassword"
 	"github.com/evertrust/trustcore/horizonrequest"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -91,8 +91,9 @@ func (r *RetrieveCentralizedPkcs12EphemeralResource) Schema(ctx context.Context,
 					"to have been escrowed at enrollment. When `true`, the provider only performs a best-effort lookup of existing enrollment material: it " +
 					"skips escrow validation and every recovery mechanism, and if it can't find the certificate or a usable enrollment request, it " +
 					"returns successfully with every computed field null instead of failing.\n\n" +
-					"~> **Best-effort behavior.** Only a 500 or an auth failure (401/403) is treated as an actual error; anything else, no matching " +
-					"certificate, an expired or purged enrollment request, a bad request, comes back as a null result. Only enable this if the " +
+					"~> **Best-effort behavior.** Only a refused authentication (401, 403, 431, or the Horizon error code `SEC-PERM-001`) or a " +
+					"server error (5xx other than 502, 503 and 504) is treated as an actual error; anything else, no matching certificate, an " +
+					"expired or purged enrollment request, a bad request, a temporary unavailability, comes back as a null result. Only enable this if the " +
 					"downstream consumer can handle null PKCS#12 material.",
 			},
 			"holder_id": schema.StringAttribute{
@@ -305,7 +306,7 @@ func resolvePkcs12(ctx context.Context, rc requestClient, certID string, skipEsc
 
 	cert, err := rc.certificate(ctx, certID)
 	if err != nil {
-		diags.AddError("Failed to retrieve certificate", err.Error())
+		diags.AddError("Failed to retrieve certificate", horizonerror.Message(err))
 		return nil, diags
 	}
 
@@ -329,8 +330,8 @@ func resolvePkcs12EnrollmentOnly(ctx context.Context, rc requestClient, certID s
 
 	cert, err := rc.certificate(ctx, certID)
 	if err != nil {
-		if isHardFailure(err) {
-			diags.AddError("Failed to retrieve certificate", err.Error())
+		if stopsRetrieval(err) {
+			diags.AddError("Failed to retrieve certificate", horizonerror.Message(err))
 			return nil, diags
 		}
 		diags.AddWarning(
@@ -373,9 +374,9 @@ func tryExistingRequest(ctx context.Context, rc requestClient, certID, holderID,
 
 	searchResp, err := rc.search(ctx, holderID, workflow)
 	if err != nil {
-		tflog.Debug(ctx, fmt.Sprintf("Skipping reuse of %s requests; search was not usable", workflow), map[string]any{"error": err.Error()})
-		if isHardFailure(err) {
-			return nil, false, fmt.Errorf("searching %s requests: %w", workflow, err)
+		tflog.Debug(ctx, fmt.Sprintf("Skipping reuse of %s requests; search was not usable", workflow), map[string]any{"error": err.Error(), "kind": horizonerror.Classify(err).String()})
+		if stopsRetrieval(err) {
+			return nil, false, fmt.Errorf("searching %s requests: %s", workflow, horizonerror.Message(err))
 		}
 		return nil, false, nil
 	}
@@ -384,9 +385,9 @@ func tryExistingRequest(ctx context.Context, rc requestClient, certID, holderID,
 	for _, id := range usableRequestIDs(searchResp, certID, workflow) {
 		getResp, err := rc.get(ctx, id)
 		if err != nil {
-			tflog.Debug(ctx, fmt.Sprintf("Skipping %s request %s; get was not usable", workflow, id), map[string]any{"error": err.Error()})
-			if isHardFailure(err) {
-				return nil, false, fmt.Errorf("retrieving %s request %s: %w", workflow, id, err)
+			tflog.Debug(ctx, fmt.Sprintf("Skipping %s request %s; get was not usable", workflow, id), map[string]any{"error": err.Error(), "kind": horizonerror.Classify(err).String()})
+			if stopsRetrieval(err) {
+				return nil, false, fmt.Errorf("retrieving %s request %s: %s", workflow, id, horizonerror.Message(err))
 			}
 			continue
 		}
@@ -408,41 +409,31 @@ func tryExistingRequest(ctx context.Context, rc requestClient, certID, holderID,
 	return nil, false, nil
 }
 
-type sdkModelError interface {
-	Model() interface{}
-}
-
-func basicErrorFrom(err error) (models.BasicError, bool) {
-	for err != nil {
-		if m, ok := err.(sdkModelError); ok {
-			if basicErr, ok := m.Model().(models.BasicError); ok {
-				return basicErr, true
-			}
-		}
-		err = errors.Unwrap(err)
-	}
-	return models.BasicError{}, false
-}
-
-func isHardFailure(err error) bool {
-	basicErr, ok := basicErrorFrom(err)
-	if !ok {
-		return false
-	}
-	switch basicErr.GetStatus() {
-	case http.StatusInternalServerError, http.StatusUnauthorized, http.StatusForbidden:
+// stopsRetrieval tells whether a failed Horizon call stops the retrieval
+// instead of being skipped: Horizon refused the credentials, or failed to
+// process the request. Any other failure, such as a missing resource, a bad
+// request, an error to retry or a network error, is skipped.
+func stopsRetrieval(err error) bool {
+	switch horizonerror.Classify(err) {
+	case horizonerror.AuthRefused, horizonerror.ServerError:
 		return true
 	default:
 		return false
 	}
 }
 
+// isCertificateNotEscrowedError tells whether Horizon refused a recover request
+// because the private key of the certificate was not escrowed. The Horizon
+// problem is read too: when the client could not decode it, err.Error() does
+// not hold its text.
 func isCertificateNotEscrowedError(err error) bool {
-	if strings.Contains(strings.ToLower(err.Error()), "escrow") {
-		return true
+	problem := horizonerror.BasicError(err)
+	for _, text := range []string{err.Error(), problem.GetMessage(), problem.GetDetail()} {
+		if strings.Contains(strings.ToLower(text), "escrow") {
+			return true
+		}
 	}
-	basicErr, ok := basicErrorFrom(err)
-	return ok && strings.Contains(strings.ToLower(basicErr.GetMessage()), "escrow")
+	return false
 }
 
 // recoveryPassword returns the password to send with a recover request. Horizon
@@ -493,11 +484,11 @@ func createRecovery(ctx context.Context, rc requestClient, certID string, cert c
 				"Certificate is not escrowed",
 				"Horizon can only recover centralized PKCS#12 material for certificates whose private key was escrowed at enrollment. "+
 					"Enable key escrow on the certificate's profile, or retrieve the PKCS#12 from the original centralized enrollment instead. "+
-					"Underlying error: "+err.Error(),
+					"Underlying error: "+horizonerror.Message(err),
 			)
 			return nil, diags
 		}
-		diags.AddError("Failed to submit recovery request", err.Error())
+		diags.AddError("Failed to submit recovery request", horizonerror.Message(err))
 		return nil, diags
 	}
 	if submitResp == nil {
@@ -545,7 +536,7 @@ func createRecovery(ctx context.Context, rc requestClient, certID string, cert c
 
 	getResp, err := rc.get(ctx, submitted.ID)
 	if err != nil {
-		diags.AddError("Failed to retrieve recovery request", err.Error())
+		diags.AddError("Failed to retrieve recovery request", horizonerror.Message(err))
 		return nil, diags
 	}
 

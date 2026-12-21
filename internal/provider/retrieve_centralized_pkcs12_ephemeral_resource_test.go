@@ -533,10 +533,19 @@ func TestResolvePkcs12(t *testing.T) {
 			wantErr: "escrow",
 		},
 		{
-			name: "create: non-escrowed certificate is detected from the SDK's structured error message, even when absent from Error()",
+			name: "create: non-escrowed certificate is detected from the message of the Horizon problem",
 			rc: &fakeRequestClient{
 				searchResults: searchMap(emptySearchResults(), emptySearchResults()),
-				submitErr:     apiErrMessage(400, "Invalid Request", "Recover request can only be made on escrowed certificate"),
+				submitErr:     apiErrMessage(t, 400, "Invalid Request", "Recover request can only be made on escrowed certificate"),
+			},
+			wantErr: "escrow",
+		},
+		{
+			name: "create: non-escrowed certificate is detected from the detail of a Horizon problem the client could not decode",
+			rc: &fakeRequestClient{
+				searchResults: searchMap(emptySearchResults(), emptySearchResults()),
+				// No message: the client fails to decode the problem, so Error() does not hold its text.
+				submitErr: apiErrBody(t, 400, `{"error":"ERR","status":400,"title":"Invalid Request","detail":"Recover request can only be made on escrowed certificate"}`),
 			},
 			wantErr: "escrow",
 		},
@@ -696,24 +705,34 @@ func TestSkipEscrowCheckDefaultsToFalse(t *testing.T) {
 	}
 }
 
-type fakeSDKError struct {
-	msg   string
-	model models.BasicError
+// apiErr returns the error the Horizon client returns when Horizon answers
+// status with a problem whose title and message are msg.
+func apiErr(t *testing.T, status int, msg string) error {
+	t.Helper()
+	return apiErrMessage(t, status, msg, msg)
 }
 
-func (e *fakeSDKError) Error() string      { return e.msg }
-func (e *fakeSDKError) Model() interface{} { return e.model }
-
-func apiErr(status int, msg string) error {
-	return apiErrMessage(status, msg, msg)
+// apiErrMessage returns the error the Horizon client returns when Horizon
+// answers status with a problem of the given title and message.
+func apiErrMessage(t *testing.T, status int, title, message string) error {
+	t.Helper()
+	return apiErrBody(t, status, fmt.Sprintf(`{"error":"ERR","status":%d,"title":%q,"message":%q}`, status, title, message))
 }
 
-func apiErrMessage(status int, msg, message string) error {
-	e := models.NewBasicError(message)
-	e.SetError("ERR")
-	e.SetStatus(int64(status))
-	e.SetTitle(msg)
-	return &fakeSDKError{msg: msg, model: *e}
+// apiErrBody returns the error the Horizon client returns when Horizon answers
+// status with body.
+func apiErrBody(t *testing.T, status int, body string) error {
+	t.Helper()
+	rc := newTestRequestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	})
+	_, err := rc.get(context.Background(), "id")
+	if err == nil {
+		t.Fatalf("Horizon answered %d and the client returned no error", status)
+	}
+	return err
 }
 
 func TestResolvePkcs12_SkipEscrowCheck(t *testing.T) {
@@ -764,23 +783,51 @@ func TestResolvePkcs12_SkipEscrowCheck(t *testing.T) {
 		{
 			name: "certificate not found (404) returns the null result without an error",
 			rc: &fakeRequestClient{
-				holderErr: apiErr(404, "Not Found"),
+				holderErr: apiErr(t, 404, "Not Found"),
 			},
 			wantNilMaterial: true,
 		},
 		{
 			name: "certificate lookup 500 surfaces an error instead of bypassing",
 			rc: &fakeRequestClient{
-				holderErr: apiErr(500, "Internal Server Error"),
+				holderErr: apiErr(t, 500, "Internal Server Error"),
 			},
 			wantErr: "Failed to retrieve certificate",
 		},
 		{
 			name: "certificate lookup auth failure surfaces an error instead of bypassing",
 			rc: &fakeRequestClient{
-				holderErr: apiErr(401, "Unauthorized"),
+				holderErr: apiErr(t, 401, "Unauthorized"),
 			},
 			wantErr: "Failed to retrieve certificate",
+		},
+		{
+			name: "certificate lookup 431 is a refused authentication and surfaces an error",
+			rc: &fakeRequestClient{
+				holderErr: apiErr(t, 431, "Request Header Fields Too Large"),
+			},
+			wantErr: "Failed to retrieve certificate",
+		},
+		{
+			name: "certificate lookup permission error (SEC-PERM-001) surfaces an error whatever the status",
+			rc: &fakeRequestClient{
+				holderErr: apiErrBody(t, 400, `{"error":"SEC-PERM-001","status":400,"title":"Insufficient privileges","message":"Insufficient privileges"}`),
+			},
+			wantErr: "Failed to retrieve certificate",
+		},
+		{
+			name: "certificate lookup 501 is a server error and surfaces an error",
+			rc: &fakeRequestClient{
+				holderErr: apiErr(t, 501, "Not Implemented"),
+			},
+			wantErr: "Failed to retrieve certificate",
+		},
+		{
+			name: "certificate lookup 503 is an error to retry and bypasses",
+			rc: &fakeRequestClient{
+				holderErr: apiErr(t, 503, "Service Unavailable"),
+			},
+			wantNilMaterial: true,
 		},
 		{
 			name: "certificate lookup error with no decoded status bypasses",
@@ -794,7 +841,7 @@ func TestResolvePkcs12_SkipEscrowCheck(t *testing.T) {
 			rc: &fakeRequestClient{
 				holderID: testHolderID,
 				searchErr: map[string]error{
-					workflowEnroll: apiErr(404, "Not Found"),
+					workflowEnroll: apiErr(t, 404, "Not Found"),
 				},
 			},
 			wantNilMaterial: true,
@@ -804,7 +851,7 @@ func TestResolvePkcs12_SkipEscrowCheck(t *testing.T) {
 			rc: &fakeRequestClient{
 				holderID: testHolderID,
 				searchErr: map[string]error{
-					workflowEnroll: apiErr(400, "Bad Request Invalid HQL Query"),
+					workflowEnroll: apiErr(t, 400, "Bad Request Invalid HQL Query"),
 				},
 			},
 			wantNilMaterial: true,
@@ -814,7 +861,17 @@ func TestResolvePkcs12_SkipEscrowCheck(t *testing.T) {
 			rc: &fakeRequestClient{
 				holderID: testHolderID,
 				searchErr: map[string]error{
-					workflowEnroll: apiErr(500, "Internal Server Error"),
+					workflowEnroll: apiErr(t, 500, "Internal Server Error"),
+				},
+			},
+			wantErr: "Failed to look up existing enrollment request",
+		},
+		{
+			name: "enrollment search permission error (SEC-PERM-001) surfaces an error instead of bypassing",
+			rc: &fakeRequestClient{
+				holderID: testHolderID,
+				searchErr: map[string]error{
+					workflowEnroll: apiErrBody(t, 400, `{"error":"SEC-PERM-001","status":400,"title":"Insufficient privileges","message":"Insufficient privileges"}`),
 				},
 			},
 			wantErr: "Failed to look up existing enrollment request",
@@ -824,7 +881,7 @@ func TestResolvePkcs12_SkipEscrowCheck(t *testing.T) {
 			rc: &fakeRequestClient{
 				holderID:      testHolderID,
 				searchResults: searchMap(searchResultsWith("e1", testCertID, workflowEnroll), emptySearchResults()),
-				getErr:        map[string]error{"e1": apiErr(404, "Not Found")},
+				getErr:        map[string]error{"e1": apiErr(t, 404, "Not Found")},
 			},
 			wantNilMaterial: true,
 		},
@@ -833,7 +890,7 @@ func TestResolvePkcs12_SkipEscrowCheck(t *testing.T) {
 			rc: &fakeRequestClient{
 				holderID:      testHolderID,
 				searchResults: searchMap(searchResultsWith("e1", testCertID, workflowEnroll), emptySearchResults()),
-				getErr:        map[string]error{"e1": apiErr(403, "Forbidden")},
+				getErr:        map[string]error{"e1": apiErr(t, 403, "Forbidden")},
 			},
 			wantErr: "Failed to look up existing enrollment request",
 		},
@@ -910,6 +967,73 @@ func TestResolvePkcs12_SkipEscrowCheck(t *testing.T) {
 			}
 			if material.Password != tt.wantPassword {
 				t.Errorf("password = %q, want %q", material.Password, tt.wantPassword)
+			}
+		})
+	}
+}
+
+// Error diagnostics show the Horizon problem formatted by trustcore, with the
+// context of the call that failed.
+func TestResolvePkcs12_DiagnosticShowsHorizonProblem(t *testing.T) {
+	const problem = `{"error":"SEC-PERM-001","status":403,"title":"Insufficient privileges","message":"Insufficient privileges","detail":"Missing permission on profile"}`
+	const formatted = "SEC-PERM-001 - Insufficient privileges: Missing permission on profile"
+	tests := []struct {
+		name        string
+		rc          *fakeRequestClient
+		skipEscrow  bool
+		wantSummary string
+		wantDetail  string
+	}{
+		{
+			name:        "certificate lookup",
+			rc:          &fakeRequestClient{holderErr: apiErrBody(t, 403, problem)},
+			wantSummary: "Failed to retrieve certificate",
+			wantDetail:  formatted,
+		},
+		{
+			name:        "certificate lookup with skip_escrow_check",
+			rc:          &fakeRequestClient{holderErr: apiErrBody(t, 403, problem)},
+			skipEscrow:  true,
+			wantSummary: "Failed to retrieve certificate",
+			wantDetail:  formatted,
+		},
+		{
+			name: "enrollment search",
+			rc: &fakeRequestClient{
+				holderID:  testHolderID,
+				searchErr: map[string]error{workflowEnroll: apiErrBody(t, 403, problem)},
+			},
+			skipEscrow:  true,
+			wantSummary: "Failed to look up existing enrollment request",
+			wantDetail:  "searching enroll requests: " + formatted,
+		},
+		{
+			name: "enrollment get",
+			rc: &fakeRequestClient{
+				holderID:      testHolderID,
+				searchResults: searchMap(searchResultsWith("e1", testCertID, workflowEnroll), emptySearchResults()),
+				getErr:        map[string]error{"e1": apiErrBody(t, 403, problem)},
+			},
+			skipEscrow:  true,
+			wantSummary: "Failed to look up existing enrollment request",
+			wantDetail:  "retrieving enroll request e1: " + formatted,
+		},
+		{
+			name: "recovery submit",
+			rc: &fakeRequestClient{
+				holderID:      testHolderID,
+				searchResults: searchMap(emptySearchResults(), emptySearchResults()),
+				submitErr:     apiErrBody(t, 403, problem),
+			},
+			wantSummary: "Failed to submit recovery request",
+			wantDetail:  formatted,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, diags := resolvePkcs12(context.Background(), tt.rc, testCertID, tt.skipEscrow)
+			if len(diags) != 1 || diags[0].Summary() != tt.wantSummary || diags[0].Detail() != tt.wantDetail {
+				t.Fatalf("diagnostics = %v, want only %q: %q", diags, tt.wantSummary, tt.wantDetail)
 			}
 		})
 	}
