@@ -43,14 +43,14 @@ provider "horizon" {
 
 ### Required
 
-- `endpoint` (String) Horizon URL, with protocol (https://) and without trailing slash. Required.
+- `endpoint` (String) Horizon URL, with protocol (http:// or https://). A trailing slash is removed. Required.
 
 ### Optional
 
-- `ca_bundle_pem` (String) PEM-encoded CA bundle to use for TLS certificate verification. Optional.
+- `ca_bundle_pem` (String) PEM-encoded CA bundle to use for TLS certificate verification, replacing the system roots. A bundle with no valid certificate is an error. Optional.
 - `client_cert_pem` (String) Client certificate to use for authentication. Required when client_key_pem is provided.
 - `client_key_pem` (String) Private key associated with the client certificate. Required when client_cert_pem is provided.
 - `password` (String) Local account password. Required when username is provided.
-- `proxy` (String) HTTP proxy URL to use for requests. Optional.
+- `proxy` (String) HTTP proxy URL to use for requests, with a scheme and a host, such as `http://proxy.example.com:3128`. It replaces `HTTP_PROXY` and `HTTPS_PROXY`; `NO_PROXY` still applies and loopback addresses are never proxied. Optional.
 - `skip_tls_verify` (Boolean) Skip TLS certificate verification. Optional, default to false. Note that this is not recommended in production.
 - `username` (String) Local account identifier. Required when password is provided.
