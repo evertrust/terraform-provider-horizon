@@ -6,10 +6,12 @@ package provider
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/evertrust/horizon-go/v2/models"
+	"github.com/evertrust/trustcore/x509cert"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -45,7 +47,10 @@ func TestRenewalTriggerFor(t *testing.T) {
 	}
 }
 
-func TestIsInRenewalWindow(t *testing.T) {
+// TestRenewalWindow covers the renewal decision of ModifyPlan: the not_after
+// and renew_before attributes go through notAfterTime and renewBeforeDuration
+// to x509cert.InRenewalWindow. A null or unknown attribute reads as 0.
+func TestRenewalWindow(t *testing.T) {
 	// Reference "now" anchors the window: renewalDate = notAfter - renewBeforeDays.
 	now := time.Date(2026, 4, 24, 12, 0, 0, 0, time.UTC)
 	day := (24 * time.Hour).Milliseconds()
@@ -134,14 +139,50 @@ func TestIsInRenewalWindow(t *testing.T) {
 			renewBeforeDays: types.Int64Value(400),
 			want:            true,
 		},
+		{
+			name:            "renew_before beyond time.Duration range → inside window, no overflow",
+			notAfter:        types.Int64Value(now.UnixMilli() + 365*day),
+			renewBeforeDays: types.Int64Value(math.MaxInt64),
+			want:            true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isInRenewalWindow(tt.notAfter, tt.renewBeforeDays, now); got != tt.want {
-				t.Fatalf("isInRenewalWindow(notAfter=%v, renewBeforeDays=%v, now=%s) = %v, want %v",
+			got := x509cert.InRenewalWindow(notAfterTime(tt.notAfter.ValueInt64()), renewBeforeDuration(tt.renewBeforeDays.ValueInt64()), now)
+			if got != tt.want {
+				t.Fatalf("InRenewalWindow(notAfter=%v, renewBeforeDays=%v, now=%s) = %v, want %v",
 					tt.notAfter, tt.renewBeforeDays, now.Format(time.RFC3339), got, tt.want)
 			}
 		})
+	}
+}
+
+func TestNotAfterTime(t *testing.T) {
+	if got := notAfterTime(0); !got.IsZero() {
+		t.Fatalf("notAfterTime(0) = %s, want time.Time{}", got)
+	}
+	const millis = int64(1_808_557_186_000)
+	if got := notAfterTime(millis); !got.Equal(time.UnixMilli(millis)) {
+		t.Fatalf("notAfterTime(%d) = %s, want %s", millis, got, time.UnixMilli(millis))
+	}
+}
+
+func TestRenewBeforeDuration(t *testing.T) {
+	tests := []struct {
+		days int64
+		want time.Duration
+	}{
+		{days: -5, want: -5 * 24 * time.Hour},
+		{days: 0, want: 0},
+		{days: 30, want: 30 * 24 * time.Hour},
+		{days: math.MaxInt64 / int64(24*time.Hour), want: time.Duration(math.MaxInt64/int64(24*time.Hour)) * 24 * time.Hour},
+		{days: math.MaxInt64/int64(24*time.Hour) + 1, want: time.Duration(math.MaxInt64)},
+		{days: math.MaxInt64, want: time.Duration(math.MaxInt64)},
+	}
+	for _, tt := range tests {
+		if got := renewBeforeDuration(tt.days); got != tt.want {
+			t.Errorf("renewBeforeDuration(%d) = %s, want %s", tt.days, got, tt.want)
+		}
 	}
 }
 
