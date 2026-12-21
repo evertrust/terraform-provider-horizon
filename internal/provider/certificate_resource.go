@@ -174,11 +174,11 @@ func (r *CertificateResource) Schema(ctx context.Context, req resource.SchemaReq
 					Attributes: map[string]schema.Attribute{
 						"label": schema.StringAttribute{
 							Required:    true,
-							Description: "Label name.",
+							Description: "Label name. Must not be empty, and must be given once in `labels`.",
 						},
 						"value": schema.StringAttribute{
 							Required:    true,
-							Description: "Label value.",
+							Description: "Label value. Must not be empty.",
 						},
 					},
 				},
@@ -418,16 +418,12 @@ func (r *CertificateResource) Create(ctx context.Context, req resource.CreateReq
 		}
 	}
 
-	// Set Labels
-	labels := make([]certificateLabelModel, 0, len(data.Labels.Elements()))
-	resp.Diagnostics.Append(data.Labels.ElementsAs(ctx, &labels, false)...)
-	labelElements := make([]models.RequestLabelElement, 0, len(labels))
-	for _, label := range labels {
-		el := models.RequestLabelElement{Label: label.Label.ValueString()}
-		el.SetValue(label.Value.ValueString())
-		labelElements = append(labelElements, el)
+	labels, labelDiags := requestLabels(ctx, data.Labels)
+	resp.Diagnostics.Append(labelDiags...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-	template.SetLabels(labelElements)
+	template.SetLabels(labels)
 
 	if !data.Owner.IsNull() {
 		owner := models.NewCertificateOwnerElementWithDefaults()
@@ -665,15 +661,12 @@ func (r *CertificateResource) Update(ctx context.Context, req resource.UpdateReq
 
 	template := models.NewWebRAUpdateRequestTemplateWithDefaults()
 
-	labels := make([]certificateLabelModel, 0, len(data.Labels.Elements()))
-	resp.Diagnostics.Append(data.Labels.ElementsAs(ctx, &labels, false)...)
-	labelElements := make([]models.RequestLabelElement, 0, len(labels))
-	for _, label := range labels {
-		el := models.RequestLabelElement{Label: label.Label.ValueString()}
-		el.SetValue(label.Value.ValueString())
-		labelElements = append(labelElements, el)
+	labels, labelDiags := requestLabels(ctx, data.Labels)
+	resp.Diagnostics.Append(labelDiags...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-	template.SetLabels(labelElements)
+	template.SetLabels(labels)
 
 	if !data.Owner.IsNull() {
 		owner := models.NewCertificateOwnerElementWithDefaults()
@@ -778,6 +771,10 @@ func (r CertificateResource) ValidateConfig(ctx context.Context, req resource.Va
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	labels, labelDiags := readLabels(ctx, data.Labels)
+	resp.Diagnostics.Append(labelDiags...)
+	resp.Diagnostics.Append(checkLabels(labels)...)
 
 	if !data.Csr.IsNull() {
 		if !data.KeyType.IsNull() {
