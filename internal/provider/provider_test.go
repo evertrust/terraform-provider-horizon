@@ -217,6 +217,9 @@ func TestProviderConfigure(t *testing.T) {
 		wantURL   string
 		wantError string
 		wantPath  path.Path // empty when the error is not tied to an attribute
+		// wantNoClient is a configuration with unknown values: no error, and
+		// no client until the values are known.
+		wantNoClient bool
 	}{
 		{
 			name:    "username and password",
@@ -293,6 +296,16 @@ func TestProviderConfigure(t *testing.T) {
 			values:    map[string]tftypes.Value{"endpoint": str("https://horizon.example")},
 			wantError: "No authentication method provided",
 		},
+		{
+			name:         "unknown endpoint",
+			values:       withPassword(map[string]tftypes.Value{"endpoint": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)}),
+			wantNoClient: true,
+		},
+		{
+			name:         "unknown password",
+			values:       map[string]tftypes.Value{"endpoint": str("https://horizon.example"), "username": str("admin"), "password": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)},
+			wantNoClient: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -318,6 +331,12 @@ func TestProviderConfigure(t *testing.T) {
 
 			if resp.Diagnostics.HasError() {
 				t.Fatalf("unexpected errors: %v", resp.Diagnostics.Errors())
+			}
+			if tt.wantNoClient {
+				if resp.ResourceData != nil || resp.DataSourceData != nil || resp.EphemeralResourceData != nil {
+					t.Fatal("a client was set from unknown values")
+				}
+				return
 			}
 			client, ok := resp.ResourceData.(*horizon.APIClient)
 			if !ok {

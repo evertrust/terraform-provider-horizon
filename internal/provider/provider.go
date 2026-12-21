@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 
+	horizon "github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/trustcore/horizonclient"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -16,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 // Ensure HorizonProvider satisfies various provider interfaces.
@@ -96,6 +98,14 @@ func (p *HorizonProvider) Configure(ctx context.Context, req provider.ConfigureR
 		return
 	}
 
+	// A value known only at apply, such as the output of a resource created
+	// in the same run, cannot build a client yet. Leave the client unset:
+	// resources that need it report it with clientConfigured.
+	if hasUnknownValue(data) {
+		tflog.Debug(ctx, "Horizon client not configured: the provider block has unknown values")
+		return
+	}
+
 	auth, ok := providerAuth(data, &resp.Diagnostics)
 	if !ok {
 		return
@@ -116,6 +126,33 @@ func (p *HorizonProvider) Configure(ctx context.Context, req provider.ConfigureR
 	resp.DataSourceData = client
 	resp.ResourceData = client
 	resp.EphemeralResourceData = client
+}
+
+// hasUnknownValue tells whether a value of the provider block is unknown.
+func hasUnknownValue(data horizonProviderModel) bool {
+	return data.Endpoint.IsUnknown() ||
+		data.Username.IsUnknown() ||
+		data.Password.IsUnknown() ||
+		data.ClientCertPem.IsUnknown() ||
+		data.ClientKeyPem.IsUnknown() ||
+		data.SkipTlsVerify.IsUnknown() ||
+		data.CaBundlePem.IsUnknown() ||
+		data.Proxy.IsUnknown()
+}
+
+// clientConfigured tells whether client is set, and adds an error when it is
+// not: Configure leaves it unset when the provider block has unknown values.
+func clientConfigured(client *horizon.APIClient, diags *diag.Diagnostics) bool {
+	if client != nil {
+		return true
+	}
+	diags.AddError(
+		"Provider not configured",
+		"The Horizon client is not configured because the provider block has values that are not known yet, "+
+			"such as the output of a resource created in the same run. "+
+			"Set these values directly in the provider block, or create the resources they depend on first.",
+	)
+	return false
 }
 
 // providerAuth picks the authentication method of the provider block. The

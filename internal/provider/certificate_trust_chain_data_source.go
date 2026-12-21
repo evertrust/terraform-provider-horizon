@@ -136,6 +136,10 @@ func (d *CertificateTrustChainDataSource) ValidateConfig(ctx context.Context, re
 }
 
 func (d *CertificateTrustChainDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	if !clientConfigured(d.client, &resp.Diagnostics) {
+		return
+	}
+
 	var data certificateTrustChainDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
