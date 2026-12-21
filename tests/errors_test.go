@@ -100,8 +100,9 @@ func TestAccRetrieveCentralizedPkcs12_UnknownCertificate(t *testing.T) {
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config:      testAccRetrieveUnknownCertificateConfig(false),
-				ExpectError: regexp.MustCompile(`(?s)Failed to retrieve certificate.*404`),
+				Config: testAccRetrieveUnknownCertificateConfig(false),
+				// The detail is the Horizon problem formatted by trustcore, without the HTTP status.
+				ExpectError: regexp.MustCompile(`Failed to retrieve certificate`),
 			},
 		},
 	})
