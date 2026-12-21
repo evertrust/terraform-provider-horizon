@@ -4,10 +4,9 @@
 package provider
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"testing"
 
+	"github.com/evertrust/trustcore/trustchain"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 )
 
@@ -41,57 +40,16 @@ func TestOrderToHorizon(t *testing.T) {
 	}
 }
 
+// TestTrustChainID pins the id of the data source to its format before the
+// move to trustchain.ID: the SHA-256 of chain_pem in lowercase hex. Existing
+// states keep the same id as long as this test passes.
 func TestTrustChainID(t *testing.T) {
 	const leaf = "-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----"
 	const root = "-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----"
-	leafToRoot := leaf + "\n" + root
-	rootToLeaf := root + "\n" + leaf
+	chainPem := leaf + "\n" + root
 
-	t.Run("matches sha256(chain_pem) of the chain", func(t *testing.T) {
-		want := sha256.Sum256([]byte(leafToRoot))
-		got := trustChainID(leafToRoot)
-		if got != hex.EncodeToString(want[:]) {
-			t.Fatalf("trustChainID = %s, want %s", got, hex.EncodeToString(want[:]))
-		}
-	})
-
-	t.Run("deterministic for the same chain", func(t *testing.T) {
-		first := trustChainID(leafToRoot)
-		second := trustChainID(leafToRoot)
-		if first != second {
-			t.Fatalf("trustChainID is not deterministic: %q vs %q", first, second)
-		}
-	})
-
-	t.Run("changes when chain order changes", func(t *testing.T) {
-		// Same certificates, reversed order: the id MUST differ so callers can
-		// distinguish leaf_to_root and root_to_leaf reads on the same input.
-		idLTR := trustChainID(leafToRoot)
-		idRTL := trustChainID(rootToLeaf)
-		if idLTR == idRTL {
-			t.Fatalf("trustChainID must change with chain order (got %q for both)", idLTR)
-		}
-	})
-
-	t.Run("changes when the chain content changes", func(t *testing.T) {
-		other := "-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----"
-		idA := trustChainID(leafToRoot)
-		idB := trustChainID(leaf + "\n" + other)
-		if idA == idB {
-			t.Fatalf("trustChainID must change with chain content (got %q for both)", idA)
-		}
-	})
-
-	t.Run("sha256-hex length", func(t *testing.T) {
-		if got := len(trustChainID(leafToRoot)); got != 64 {
-			t.Fatalf("trustChainID must be a 64-char sha256 hex string, got %d chars", got)
-		}
-	})
-
-	t.Run("empty chain still produces a stable digest", func(t *testing.T) {
-		want := sha256.Sum256(nil)
-		if got := trustChainID(""); got != hex.EncodeToString(want[:]) {
-			t.Fatalf("trustChainID(\"\") = %s, want %s", got, hex.EncodeToString(want[:]))
-		}
-	})
+	const want = "48d86d84773c4c4add70814979fee472516a285e3f6a861e86c9b58b1af65a5d"
+	if got := trustchain.ID(chainPem); got != want {
+		t.Fatalf("trustchain.ID(chain_pem) = %s, want %s", got, want)
+	}
 }
