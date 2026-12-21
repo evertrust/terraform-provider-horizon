@@ -125,7 +125,7 @@ resource "horizon_certificate" "example_decentralized" {
 - `pkcs12` (String, Sensitive) Base64-encoded PKCS12 file containing the certificate and the private key. Provided when using centralized enrollment.
 - `pkcs12_write_only` (Boolean) When true, the PKCS12 value returned/generated for centralized enrollment is not persisted to Terraform state. Only meaningful for centralized enrollment. Sensitive material will not be recoverable from state after apply.
 - `renew_before` (Number) How many days before expiration the certificate should be renewed. When a `plan` or `apply` runs inside that window, the provider triggers a renewal on already existing enrollments. For decentralized enrollments, the existing `csr` is reused; if you want a brand-new key on each renewal, regenerate the CSR-producing resource (e.g. `tls_private_key`) so a fresh CSR reaches the renew call.
-- `revoke_on_delete` (Boolean) Whether to revoke certificate when it is removed from the Terraform state or not.
+- `revoke_on_delete` (Boolean) Whether to revoke certificate when it is removed from the Terraform state or not. The certificate is revoked with the `cessationofoperation` reason. If the certificate is already revoked on Horizon, the destroy succeeds with a warning instead of failing.
 - `sans` (Attributes Set) Subject alternative names of the certificate. This is ignored when csr is provided. (see [below for nested schema](#nestedatt--sans))
 - `subject` (Attributes Set) Subject elements of the certificate. This is ignored when csr is provided. (see [below for nested schema](#nestedatt--subject))
 - `team` (String) Team associated with the certificate.
