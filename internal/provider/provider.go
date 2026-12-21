@@ -5,12 +5,11 @@ package provider
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"net/url"
+	"errors"
 
-	horizon "github.com/evertrust/horizon-go/v2"
+	"github.com/evertrust/trustcore/horizonclient"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -53,7 +52,7 @@ func (p *HorizonProvider) Schema(ctx context.Context, req provider.SchemaRequest
 		Description: "The Horizon provider is used to interact with the Horizon API. It can manage the lifecycle of certificates and other resources.",
 		Attributes: map[string]schema.Attribute{
 			"endpoint": schema.StringAttribute{
-				MarkdownDescription: "Horizon URL, with protocol (https://) and without trailing slash. Required.",
+				MarkdownDescription: "Horizon URL, with protocol (http:// or https://). A trailing slash is removed. Required.",
 				Required:            true,
 			},
 			"username": schema.StringAttribute{
@@ -77,11 +76,11 @@ func (p *HorizonProvider) Schema(ctx context.Context, req provider.SchemaRequest
 				Optional:            true,
 			},
 			"ca_bundle_pem": schema.StringAttribute{
-				MarkdownDescription: "PEM-encoded CA bundle to use for TLS certificate verification. Optional.",
+				MarkdownDescription: "PEM-encoded CA bundle to use for TLS certificate verification, replacing the system roots. A bundle with no valid certificate is an error. Optional.",
 				Optional:            true,
 			},
 			"proxy": schema.StringAttribute{
-				MarkdownDescription: "HTTP proxy URL to use for requests. Optional.",
+				MarkdownDescription: "HTTP proxy URL to use for requests, with a scheme and a host, such as `http://proxy.example.com:3128`. It replaces `HTTP_PROXY` and `HTTPS_PROXY`; `NO_PROXY` still applies and loopback addresses are never proxied. Optional.",
 				Optional:            true,
 			},
 		},
@@ -97,65 +96,70 @@ func (p *HorizonProvider) Configure(ctx context.Context, req provider.ConfigureR
 		return
 	}
 
-	endpoint, err := url.Parse(data.Endpoint.ValueString())
+	auth, ok := providerAuth(data, &resp.Diagnostics)
+	if !ok {
+		return
+	}
+
+	client, err := horizonclient.New(horizonclient.Options{
+		URL:                data.Endpoint.ValueString(),
+		Auth:               auth,
+		CABundlePEM:        []byte(data.CaBundlePem.ValueString()),
+		InsecureSkipVerify: data.SkipTlsVerify.ValueBool(),
+		ProxyURL:           data.Proxy.ValueString(),
+	})
 	if err != nil {
-		resp.Diagnostics.AddError("Invalid endpoint URL", err.Error())
+		addClientError(&resp.Diagnostics, err)
 		return
 	}
-
-	cfg := horizon.NewConfiguration()
-	cfg.Servers = horizon.ServerConfigurations{
-		horizon.ServerConfiguration{URL: endpoint.String()},
-	}
-	cfg.Scheme = endpoint.Scheme
-
-	if data.SkipTlsVerify.ValueBool() {
-		cfg.GetTlsConfig().InsecureSkipVerify = true
-	}
-
-	if !data.Proxy.IsNull() {
-		proxyUrl, err := url.Parse(data.Proxy.ValueString())
-		if err != nil {
-			resp.Diagnostics.AddError("Invalid proxy URL", err.Error())
-			return
-		}
-		cfg.SetProxyUrl(proxyUrl)
-	}
-
-	if !data.CaBundlePem.IsNull() {
-		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM([]byte(data.CaBundlePem.ValueString()))
-		cfg.GetTlsConfig().RootCAs = pool
-	}
-
-	if !data.Username.IsNull() {
-		if data.Password.IsNull() {
-			resp.Diagnostics.AddError("Password is required when username is provided.", "")
-			return
-		}
-		cfg.SetPasswordAuth(data.Username.ValueString(), data.Password.ValueString())
-	} else if !data.ClientCertPem.IsNull() {
-		if data.ClientKeyPem.IsNull() {
-			resp.Diagnostics.AddError("client_key_pem is required when client_cert_pem is provided.", "")
-			return
-		}
-
-		parsedCert, err := tls.X509KeyPair([]byte(data.ClientCertPem.ValueString()), []byte(data.ClientKeyPem.ValueString()))
-		if err != nil {
-			resp.Diagnostics.AddError("Failed to load TLS certificate", err.Error())
-			return
-		}
-		cfg.SetCertAuth(parsedCert)
-	} else {
-		resp.Diagnostics.AddError("No authentication method provided", "Please provide either username/password or client_cert_pem/client_key_pem.")
-		return
-	}
-
-	client := horizon.NewAPIClient(cfg)
 
 	resp.DataSourceData = client
 	resp.ResourceData = client
 	resp.EphemeralResourceData = client
+}
+
+// providerAuth picks the authentication method of the provider block. The
+// provider needs credentials: unlike trustcore, it never builds an anonymous
+// client.
+func providerAuth(data horizonProviderModel, diags *diag.Diagnostics) (horizonclient.Auth, bool) {
+	switch {
+	case !data.Username.IsNull():
+		if data.Password.IsNull() {
+			diags.AddError("Password is required when username is provided.", "")
+			return nil, false
+		}
+		return horizonclient.PasswordAuth(data.Username.ValueString(), data.Password.ValueString()), true
+	case !data.ClientCertPem.IsNull():
+		if data.ClientKeyPem.IsNull() {
+			diags.AddError("client_key_pem is required when client_cert_pem is provided.", "")
+			return nil, false
+		}
+		return horizonclient.ClientCertificatePEMAuth([]byte(data.ClientCertPem.ValueString()), []byte(data.ClientKeyPem.ValueString())), true
+	default:
+		diags.AddError("No authentication method provided", "Please provide either username/password or client_cert_pem/client_key_pem.")
+		return nil, false
+	}
+}
+
+// addClientError reports an error of horizonclient.New on the provider
+// attribute that caused it.
+func addClientError(diags *diag.Diagnostics, err error) {
+	switch {
+	case errors.Is(err, horizonclient.ErrMissingURL),
+		errors.Is(err, horizonclient.ErrInvalidURL),
+		errors.Is(err, horizonclient.ErrUnsupportedScheme):
+		diags.AddAttributeError(path.Root("endpoint"), "Invalid endpoint URL", err.Error())
+	case errors.Is(err, horizonclient.ErrInvalidProxyURL):
+		diags.AddAttributeError(path.Root("proxy"), "Invalid proxy URL", err.Error())
+	case errors.Is(err, horizonclient.ErrInvalidCABundle):
+		diags.AddAttributeError(path.Root("ca_bundle_pem"), "Invalid CA bundle", err.Error())
+	case errors.Is(err, horizonclient.ErrInvalidClientCertificate):
+		diags.AddAttributeError(path.Root("client_cert_pem"), "Failed to load TLS certificate", err.Error())
+	case errors.Is(err, horizonclient.ErrMissingCredentials):
+		diags.AddError("Incomplete credentials", err.Error())
+	default:
+		diags.AddError("Failed to create the Horizon client", err.Error())
+	}
 }
 
 func (p *HorizonProvider) Resources(ctx context.Context) []func() resource.Resource {
