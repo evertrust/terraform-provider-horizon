@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -12,7 +13,9 @@ import (
 
 	horizon "github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/horizon-go/v2/models"
+	"github.com/evertrust/trustcore/horizonerror"
 	"github.com/evertrust/trustcore/horizonrequest"
+	"github.com/evertrust/trustcore/horizonworkflow"
 	"github.com/evertrust/trustcore/x509cert"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -28,12 +31,10 @@ import (
 )
 
 const (
-	webRAModule      = "webra"
-	workflowEnroll   = "enroll"
-	workflowUpdate   = "update"
-	workflowRenew    = "renew"
-	workflowRevoke   = "revoke"
-	revocationReason = "cessationofoperation"
+	webRAModule    = "webra"
+	workflowEnroll = "enroll"
+	workflowUpdate = "update"
+	workflowRenew  = "renew"
 )
 
 func NewCertificateResource() resource.Resource {
@@ -229,7 +230,7 @@ func (r *CertificateResource) Schema(ctx context.Context, req resource.SchemaReq
 				Description: "Signing algorithm of the certificate. For example: `SHA256WITHRSA`",
 			},
 			"revoke_on_delete": schema.BoolAttribute{
-				Description: "Whether to revoke certificate when it is removed from the Terraform state or not.",
+				Description: "Whether to revoke certificate when it is removed from the Terraform state or not. The certificate is revoked with the `cessationofoperation` reason. If the certificate is already revoked on Horizon, the destroy succeeds with a warning instead of failing.",
 				Optional:    true,
 			},
 			"renew_before": schema.Int64Attribute{
@@ -318,6 +319,10 @@ func (r *CertificateResource) Configure(ctx context.Context, req resource.Config
 }
 
 func (r *CertificateResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	if !clientConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
+
 	var data certificateResourceModel
 
 	// Read Terraform plan data into the model
@@ -523,6 +528,10 @@ func (r *CertificateResource) Create(ctx context.Context, req resource.CreateReq
 }
 
 func (r *CertificateResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if !clientConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
+
 	var data certificateResourceModel
 
 	// Read Terraform prior state data into the model
@@ -554,6 +563,10 @@ func (r *CertificateResource) Read(ctx context.Context, req resource.ReadRequest
 }
 
 func (r *CertificateResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if !clientConfigured(r.client, &resp.Diagnostics) {
+		return
+	}
+
 	var data certificateResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
@@ -714,20 +727,43 @@ func (r *CertificateResource) Delete(ctx context.Context, req resource.DeleteReq
 	}
 
 	if data.RevokeOnDelete.ValueBool() {
-		revokeTemplate := models.NewWebRARevokeRequestTemplateWithDefaults()
-		reason := revocationReason
-		revokeTemplate.RevocationReason.Set(&reason)
-
-		submit := models.NewWebRARevokeRequestOnSubmit(*revokeTemplate, workflowRevoke)
-		submit.SetCertificateId(data.Id.ValueString())
-
-		_, _, err := r.client.RequestAPI.RequestSubmit(ctx).
-			RequestSubmitRequest(models.WebRARevokeRequestOnSubmitAsRequestSubmitRequest(submit)).
-			Execute()
-		if err != nil {
-			resp.Diagnostics.AddError("Failed to revoke certificate", err.Error())
+		if !clientConfigured(r.client, &resp.Diagnostics) {
+			return
 		}
+		resp.Diagnostics.Append(revokeCertificate(ctx, r.client, data.Id.ValueString())...)
 	}
+}
+
+// revokeCertificate revokes the certificate certID with the cessation of
+// operation reason, for revoke_on_delete. A certificate that is already revoked
+// is the state a destroy expects: it is a warning, not an error, and the
+// resource is still removed from the state.
+func revokeCertificate(ctx context.Context, client *horizon.APIClient, certID string) diag.Diagnostics {
+	var diags diag.Diagnostics
+
+	result, err := horizonworkflow.Revoke(ctx, client, horizonworkflow.RevokeOptions{
+		CertificateID: certID,
+		Reason:        horizonworkflow.ReasonCessationOfOperation,
+	})
+	if err != nil {
+		detail := horizonerror.Message(err)
+		if errors.Is(err, horizonworkflow.ErrRevokeFailed) {
+			// horizonerror reads the problem of the revoke request only. The
+			// full error also tells whether trustcore could check that the
+			// certificate was already revoked, and why not.
+			detail += "\n\n" + err.Error()
+		}
+		diags.AddError("Failed to revoke certificate", detail)
+		return diags
+	}
+
+	if result.AlreadyRevoked {
+		diags.AddWarning(
+			"Certificate already revoked",
+			fmt.Sprintf("Certificate %s is already revoked on Horizon. No new revocation was made, and the resource is removed from the Terraform state.", certID),
+		)
+	}
+	return diags
 }
 
 func (r *CertificateResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
