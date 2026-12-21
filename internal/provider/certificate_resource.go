@@ -6,12 +6,14 @@ package provider
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"time"
 
 	horizon "github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/horizon-go/v2/models"
 	"github.com/evertrust/trustcore/horizonrequest"
+	"github.com/evertrust/trustcore/x509cert"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -776,7 +778,7 @@ func (r *CertificateResource) ModifyPlan(ctx context.Context, req resource.Modif
 		return
 	}
 
-	if !isInRenewalWindow(state.NotAfter, plan.RenewBefore, time.Now()) {
+	if !x509cert.InRenewalWindow(notAfterTime(state.NotAfter.ValueInt64()), renewBeforeDuration(plan.RenewBefore.ValueInt64()), time.Now()) {
 		return
 	}
 
@@ -863,15 +865,26 @@ func metadataChanged(plan, prior certificateResourceModel) bool {
 		!plan.Labels.Equal(prior.Labels)
 }
 
-func isInRenewalWindow(notAfter types.Int64, renewBeforeDays types.Int64, now time.Time) bool {
-	if renewBeforeDays.IsNull() || renewBeforeDays.IsUnknown() || renewBeforeDays.ValueInt64() <= 0 {
-		return false
+// notAfterTime converts the not_after attribute, in Unix milliseconds, to the
+// expiration date x509cert.InRenewalWindow expects: 0 (also the value of a
+// null or unknown attribute) means no known date and maps to time.Time{}.
+func notAfterTime(notAfterMillis int64) time.Time {
+	if notAfterMillis == 0 {
+		return time.Time{}
 	}
-	if notAfter.IsNull() || notAfter.IsUnknown() || notAfter.ValueInt64() == 0 {
-		return false
+	return time.UnixMilli(notAfterMillis)
+}
+
+// renewBeforeDuration converts the renew_before attribute, in days, to the
+// duration x509cert.InRenewalWindow expects. A value too large for a
+// time.Duration is capped so it still opens the window instead of wrapping
+// around to a negative duration.
+func renewBeforeDuration(days int64) time.Duration {
+	const maxDays = int64(math.MaxInt64 / int64(24*time.Hour))
+	if days > maxDays {
+		return time.Duration(math.MaxInt64)
 	}
-	renewalDate := time.UnixMilli(notAfter.ValueInt64()).AddDate(0, 0, -int(renewBeforeDays.ValueInt64()))
-	return now.After(renewalDate)
+	return time.Duration(days) * 24 * time.Hour
 }
 
 // validateWriteOnlyFlags rejects unknown values for the write-only flags.

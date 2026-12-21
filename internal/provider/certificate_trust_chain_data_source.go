@@ -5,12 +5,11 @@ package provider
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strings"
 
 	horizon "github.com/evertrust/horizon-go/v2"
+	"github.com/evertrust/trustcore/trustchain"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -213,12 +212,7 @@ func (d *CertificateTrustChainDataSource) Read(ctx context.Context, req datasour
 	data.ChainPem = types.StringValue(chainPem)
 	data.Length = types.Int64Value(int64(len(chainPems)))
 	data.Order = types.StringValue(order)
-	data.Id = types.StringValue(trustChainID(chainPem))
+	data.Id = types.StringValue(trustchain.ID(chainPem))
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-}
-
-func trustChainID(chainPem string) string {
-	sum := sha256.Sum256([]byte(chainPem))
-	return hex.EncodeToString(sum[:])
 }
