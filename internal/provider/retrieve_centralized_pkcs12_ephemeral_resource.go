@@ -164,11 +164,7 @@ func (r *RetrieveCentralizedPkcs12EphemeralResource) Open(ctx context.Context, r
 		return
 	}
 
-	if r.client == nil {
-		resp.Diagnostics.AddError(
-			"Provider not configured",
-			"The Horizon client is not configured. Please report this issue to the provider developers.",
-		)
+	if !clientConfigured(r.client, &resp.Diagnostics) {
 		return
 	}
 
