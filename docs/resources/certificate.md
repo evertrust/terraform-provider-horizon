@@ -152,8 +152,8 @@ resource "horizon_certificate" "example_decentralized" {
 
 Required:
 
-- `label` (String) Label name.
-- `value` (String) Label value.
+- `label` (String) Label name. Must not be empty, and must be given once in `labels`.
+- `value` (String) Label value. Must not be empty.
 
 
 <a id="nestedatt--sans"></a>
