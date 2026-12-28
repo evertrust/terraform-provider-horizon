@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -144,136 +145,71 @@ func TestIsInRenewalWindow(t *testing.T) {
 	}
 }
 
-func TestExtractRenewedCertificate(t *testing.T) {
-	// A minimal valid Certificate inside a renew response.
-	validCert := &models.Certificate{Id: "cert-42"}
+func TestSubmittedCertificate(t *testing.T) {
+	validCert := &models.Certificate{Id: "cert-42", Certificate: "PEM"}
+	certWithoutPEM := &models.Certificate{Id: "cert-42"}
 
-	renewedWithCert := models.NewWebRARenewRequestOnSubmitResponseWithDefaults()
-	renewedWithCert.Certificate.Set(validCert)
+	enroll := func(cert *models.Certificate) *models.RequestSubmit201Response {
+		r := models.NewWebRAEnrollRequestOnSubmitResponseWithDefaults()
+		r.Module, r.Workflow = webRAModule, workflowEnroll
+		r.Certificate.Set(cert)
+		return &models.RequestSubmit201Response{WebRAEnrollRequestOnSubmitResponse: r}
+	}
+	renew := func(cert *models.Certificate) *models.RequestSubmit201Response {
+		r := models.NewWebRARenewRequestOnSubmitResponseWithDefaults()
+		r.Module, r.Workflow = webRAModule, workflowRenew
+		r.Certificate.Set(cert)
+		return &models.RequestSubmit201Response{WebRARenewRequestOnSubmitResponse: r}
+	}
+	update := func(cert *models.Certificate) *models.RequestSubmit201Response {
+		r := models.NewWebRAUpdateRequestOnSubmitResponseWithDefaults()
+		r.Module, r.Workflow = models.MODULE_WEBRA, workflowUpdate
+		r.Certificate.Set(cert)
+		return &models.RequestSubmit201Response{WebRAUpdateRequestOnSubmitResponse: r}
+	}
 
-	renewedWithoutCert := models.NewWebRARenewRequestOnSubmitResponseWithDefaults()
-	// Certificate left unset (NullableCertificate.Get() returns nil).
-
-	tests := []struct {
-		name        string
-		resp        *models.RequestSubmit201Response
-		wantErr     bool
-		wantSummary string // substring match on the error summary
+	workflows := []struct {
+		workflow models.Workflow
+		response func(*models.Certificate) *models.RequestSubmit201Response
+		other    *models.RequestSubmit201Response // response of another workflow
 	}{
-		{
-			name:        "nil response → empty renew error",
-			resp:        nil,
-			wantErr:     true,
-			wantSummary: "Empty renew response",
-		},
-		{
-			name:        "response without WebRARenewRequestOnSubmitResponse → unexpected type",
-			resp:        &models.RequestSubmit201Response{},
-			wantErr:     true,
-			wantSummary: "Unexpected response type",
-		},
-		{
-			name: "renew response without certificate → missing certificate",
-			resp: &models.RequestSubmit201Response{
-				WebRARenewRequestOnSubmitResponse: renewedWithoutCert,
-			},
-			wantErr:     true,
-			wantSummary: "Missing certificate in renew response",
-		},
-		{
-			name: "valid renew response → no diagnostic, certificate returned",
-			resp: &models.RequestSubmit201Response{
-				WebRARenewRequestOnSubmitResponse: renewedWithCert,
-			},
-			wantErr: false,
-		},
+		{models.WORKFLOW_ENROLL, enroll, renew(validCert)},
+		{models.WORKFLOW_RENEW, renew, update(validCert)},
+		{models.WORKFLOW_UPDATE, update, enroll(validCert)},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, diags := extractRenewedCertificate(tt.resp)
-			if diags.HasError() != tt.wantErr {
-				t.Fatalf("diags.HasError() = %v, want %v (diags: %v)", diags.HasError(), tt.wantErr, diags)
-			}
-			if tt.wantErr {
-				if got != nil {
-					t.Errorf("expected nil response on error, got %+v", got)
+	for _, w := range workflows {
+		tests := []struct {
+			name        string
+			resp        *models.RequestSubmit201Response
+			wantSummary string // empty = success
+		}{
+			{"nil response", nil, fmt.Sprintf("Empty %s response", w.workflow)},
+			{"response without a request", &models.RequestSubmit201Response{}, "Unexpected response type"},
+			{"response of another workflow", w.other, "Unexpected response type"},
+			{"response without certificate", w.response(nil), fmt.Sprintf("Missing certificate in %s response", w.workflow)},
+			{"certificate without PEM", w.response(certWithoutPEM), fmt.Sprintf("Missing certificate in %s response", w.workflow)},
+			{"valid response", w.response(validCert), ""},
+		}
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s: %s", w.workflow, tt.name), func(t *testing.T) {
+				got, diags := submittedCertificate(tt.resp, w.workflow)
+				if tt.wantSummary != "" {
+					if got != nil {
+						t.Errorf("expected nil certificate on error, got %+v", got)
+					}
+					if !containsErrorSummary(diags, tt.wantSummary) {
+						t.Errorf("expected error summary %q, got %v", tt.wantSummary, diags)
+					}
+					return
 				}
-				if !containsErrorSummary(diags, tt.wantSummary) {
-					t.Errorf("expected error summary containing %q, got %v", tt.wantSummary, diags)
+				if diags.HasError() {
+					t.Fatalf("unexpected diagnostics: %v", diags)
 				}
-				return
-			}
-			if got == nil {
-				t.Fatalf("expected non-nil response on success")
-			}
-			if got.Certificate.Get() == nil || got.Certificate.Get().Id != "cert-42" {
-				t.Errorf("expected embedded certificate id 'cert-42', got %+v", got.Certificate.Get())
-			}
-		})
-	}
-}
-
-func TestExtractUpdatedCertificate(t *testing.T) {
-	validCert := &models.Certificate{Id: "cert-42"}
-
-	updatedWithCert := models.NewWebRAUpdateRequestOnSubmitResponseWithDefaults()
-	updatedWithCert.Certificate.Set(validCert)
-
-	updatedWithoutCert := models.NewWebRAUpdateRequestOnSubmitResponseWithDefaults()
-
-	tests := []struct {
-		name        string
-		resp        *models.RequestSubmit201Response
-		wantErr     bool
-		wantSummary string
-	}{
-		{
-			name:        "nil response → empty update error",
-			resp:        nil,
-			wantErr:     true,
-			wantSummary: "Empty update response",
-		},
-		{
-			name:        "response without WebRAUpdateRequestOnSubmitResponse → unexpected type",
-			resp:        &models.RequestSubmit201Response{},
-			wantErr:     true,
-			wantSummary: "Unexpected response type",
-		},
-		{
-			name: "update response without certificate → missing certificate",
-			resp: &models.RequestSubmit201Response{
-				WebRAUpdateRequestOnSubmitResponse: updatedWithoutCert,
-			},
-			wantErr:     true,
-			wantSummary: "Missing certificate in update response",
-		},
-		{
-			name: "valid update response → no diagnostic, certificate returned",
-			resp: &models.RequestSubmit201Response{
-				WebRAUpdateRequestOnSubmitResponse: updatedWithCert,
-			},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, diags := extractUpdatedCertificate(tt.resp)
-			if diags.HasError() != tt.wantErr {
-				t.Fatalf("diags.HasError() = %v, want %v (diags: %v)", diags.HasError(), tt.wantErr, diags)
-			}
-			if tt.wantErr {
-				if got != nil {
-					t.Errorf("expected nil certificate on error, got %+v", got)
+				if got == nil || got.Id != "cert-42" {
+					t.Errorf("expected certificate id 'cert-42', got %+v", got)
 				}
-				if !containsErrorSummary(diags, tt.wantSummary) {
-					t.Errorf("expected error summary containing %q, got %v", tt.wantSummary, diags)
-				}
-				return
-			}
-			if got == nil || got.Id != "cert-42" {
-				t.Errorf("expected certificate id 'cert-42', got %+v", got)
-			}
-		})
+			})
+		}
 	}
 }
 
